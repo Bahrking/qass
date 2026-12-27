@@ -343,4 +343,53 @@ jobs:
                       float[] pts = {lastX, lastY, x, y};
                       inv.mapPoints(pts);
                       Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-                      p.setStyle(Paint.
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeCap(Paint.Cap.ROUND);
+                      p.setStrokeWidth(inv.mapRadius(brush));
+                      if (restore) p.setShader(new BitmapShader(original, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+                      else p.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+                      new Canvas(cut).drawLine(pts[0], pts[1], pts[2], pts[3], p);
+                      lastX = x;
+                      lastY = y;
+                      invalidate();
+                  }
+
+                  @Override public boolean onTouchEvent(MotionEvent e) {
+                      if (cut == null || showOriginal) return true;
+                      int action = e.getActionMasked();
+                      if (e.getPointerCount() >= 2) {
+                          float dx = e.getX(0) - e.getX(1), dy = e.getY(0) - e.getY(1);
+                          float d = (float) Math.hypot(dx, dy);
+                          float mx = (e.getX(0) + e.getX(1)) / 2, my = (e.getY(0) + e.getY(1)) / 2;
+                          if (pinching && action == MotionEvent.ACTION_MOVE && span > 0) {
+                              zoom = Math.max(1, Math.min(8, zoom * d / span));
+                              panX += mx - midX;
+                              panY += my - midY;
+                          }
+                          span = d;
+                          midX = mx;
+                          midY = my;
+                          pinching = action != MotionEvent.ACTION_POINTER_UP;
+                          drawing = false;
+                          invalidate();
+                      } else if (action == MotionEvent.ACTION_DOWN) {
+                          pinching = false;
+                          drawing = true;
+                          job++;
+                          remember();
+                          lastX = e.getX();
+                          lastY = e.getY();
+                          stroke(lastX, lastY);
+                      } else if (action == MotionEvent.ACTION_MOVE && drawing) {
+                          stroke(e.getX(), e.getY());
+                      }
+                      return true;
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qass-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
