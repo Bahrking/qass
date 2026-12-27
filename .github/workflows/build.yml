@@ -30,8 +30,8 @@ jobs:
                   applicationId 'app.qass'
                   minSdk 29
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
               }
           }
           dependencies {
@@ -41,7 +41,7 @@ jobs:
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="قَصّ" android:supportsRtl="true"
+              <application android:label="قَصّ" android:supportsRtl="true" android:largeHeap="true"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="subject_segment"/>
                   <activity android:name=".MainActivity" android:exported="true"
@@ -61,7 +61,7 @@ jobs:
           import android.app.Activity;
           import android.content.*;
           import android.graphics.*;
-          import android.graphics.drawable.*;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.*;
           import android.provider.MediaStore;
@@ -71,12 +71,16 @@ jobs:
           import com.google.mlkit.vision.common.InputImage;
           import com.google.mlkit.vision.segmentation.subject.*;
           import java.io.OutputStream;
+          import java.util.ArrayDeque;
 
           public class MainActivity extends Activity {
-              private ImageView view;
-              private TextView status;
-              private Bitmap original, cut, back, result;
-              private int mode = 0, job = 0;
+              private static final int ACCENT = 0xff5ee0c8, PANEL = 0xff1e2139;
+              private Editor editor;
+              private TextView status, eraseBtn, restoreBtn;
+              private Bitmap original, cut, back;
+              private int mode = 0, brush = 40, job = 0;
+              private boolean restore = false, showOriginal = false;
+              private final ArrayDeque<Bitmap> undo = new ArrayDeque<>();
               private SubjectSegmenter segmenter;
 
               @Override protected void onCreate(Bundle b) {
@@ -86,68 +90,146 @@ jobs:
                   ModuleInstall.getClient(this).installModules(
                       ModuleInstallRequest.newBuilder().addApi(segmenter).build());
 
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setBackgroundColor(0xff12142b);
-                  root.setPadding(32, 48, 32, 32);
+                  LinearLayout root = column();
+                  root.setBackgroundColor(0xff101225);
+                  root.setPadding(28, 56, 28, 28);
                   root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
-                  status = new TextView(this);
-                  status.setTextColor(Color.WHITE);
-                  status.setTextSize(18);
+                  LinearLayout top = new LinearLayout(this);
+                  top.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView title = label("✂ قَصّ", 26);
+                  top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+                  top.addView(pill("＋ صورة", PANEL, Color.WHITE, () -> pick(1)));
+                  top.addView(pill("⤓ حفظ", ACCENT, 0xff062b29, this::save));
+                  root.addView(top);
+
+                  status = label("اضغط «＋ صورة» للبدء", 14);
                   status.setGravity(Gravity.CENTER);
-                  status.setText("اختر صورة لمسح خلفيتها");
+                  status.setPadding(0, 16, 0, 16);
                   root.addView(status);
 
-                  view = new ImageView(this);
-                  view.setAdjustViewBounds(true);
-                  view.setOnTouchListener((v, e) -> {
-                      if (result == null) return false;
-                      boolean down = e.getAction() == MotionEvent.ACTION_DOWN
-                          || e.getAction() == MotionEvent.ACTION_MOVE;
-                      view.setImageBitmap(down ? original : result);
-                      return true;
-                  });
-                  FrameLayout frame = new FrameLayout(this);
-                  frame.addView(view, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-                  root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
+                  editor = new Editor(this);
+                  root.addView(editor, new LinearLayout.LayoutParams(-1, 0, 1));
 
-                  button(root, "📷 اختر صورة", () -> pick(1));
-                  LinearLayout row = new LinearLayout(this);
-                  String[] names = {"شفاف", "أبيض", "أسود", "متدرج"};
-                  for (int i = 0; i < names.length; i++) {
-                      final int m = i;
-                      Button btn = button(row, names[i], () -> { mode = m; render(); });
-                      btn.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-                  }
-                  root.addView(row);
-                  button(root, "🖼️ خلفية من صورة", () -> pick(2));
-                  button(root, "💾 حفظ PNG", this::save);
+                  SeekBar size = new SeekBar(this);
+                  size.setMax(100);
+                  size.setProgress(brush);
+                  size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean u) {
+                          brush = p + 5;
+                          status.setText("حجم الفرشاة: " + brush);
+                      }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  root.addView(size);
+
+                  LinearLayout tools = new LinearLayout(this);
+                  eraseBtn = tool(tools, "⌫", "ممحاة", () -> select(false));
+                  restoreBtn = tool(tools, "✎", "استرجاع", () -> select(true));
+                  tool(tools, "↶", "تراجع", () -> {
+                      if (!undo.isEmpty()) { cut = undo.pop(); editor.invalidate(); }
+                  });
+                  tool(tools, "◐", "الأصل", () -> { showOriginal = !showOriginal; editor.invalidate(); });
+                  tool(tools, "✦", "تلقائي", this::auto);
+                  root.addView(tools);
+
+                  LinearLayout colors = new LinearLayout(this);
+                  colors.setGravity(Gravity.CENTER);
+                  swatch(colors, "▦", 0xffbbbbbb, 0);
+                  swatch(colors, "", Color.WHITE, 1);
+                  swatch(colors, "", Color.BLACK, 2);
+                  swatch(colors, "", 0xff6a4bd1, 3);
+                  swatch(colors, "", 0xffff7a8a, 4);
+                  swatch(colors, "🖼", PANEL, 5);
+                  root.addView(colors);
+                  select(false);
                   setContentView(root);
               }
 
-              private Button button(LinearLayout parent, String text, Runnable action) {
-                  Button b = new Button(this);
-                  b.setText(text);
-                  b.setOnClickListener(v -> action.run());
-                  parent.addView(b);
-                  return b;
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private TextView label(String text, int sp) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(sp);
+                  t.setTextColor(Color.WHITE);
+                  return t;
+              }
+
+              private GradientDrawable shape(int color, float radius) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(radius);
+                  return g;
+              }
+
+              private TextView pill(String text, int bg, int fg, Runnable action) {
+                  TextView t = label(text, 16);
+                  t.setTextColor(fg);
+                  t.setBackground(shape(bg, 80));
+                  t.setPadding(44, 24, 44, 24);
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+                  p.setMarginStart(16);
+                  t.setLayoutParams(p);
+                  t.setOnClickListener(v -> action.run());
+                  return t;
+              }
+
+              private TextView tool(LinearLayout row, String icon, String name, Runnable action) {
+                  TextView t = label(icon + "\n" + name, 13);
+                  t.setGravity(Gravity.CENTER);
+                  t.setBackground(shape(PANEL, 32));
+                  t.setPadding(0, 18, 0, 18);
+                  t.setOnClickListener(v -> action.run());
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+                  p.setMargins(6, 6, 6, 6);
+                  row.addView(t, p);
+                  return t;
+              }
+
+              private void swatch(LinearLayout row, String icon, int color, int m) {
+                  TextView t = label(icon, 18);
+                  t.setGravity(Gravity.CENTER);
+                  GradientDrawable g = shape(color, 100);
+                  g.setStroke(3, 0x66ffffff);
+                  t.setBackground(g);
+                  t.setOnClickListener(v -> {
+                      if (m == 5) pick(2);
+                      else { mode = m; showOriginal = false; editor.invalidate(); }
+                  });
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(110, 110);
+                  p.setMargins(14, 18, 14, 0);
+                  row.addView(t, p);
+              }
+
+              private void select(boolean r) {
+                  restore = r;
+                  showOriginal = false;
+                  eraseBtn.setBackground(shape(r ? PANEL : 0xff2f7f73, 32));
+                  restoreBtn.setBackground(shape(r ? 0xff2f7f73 : PANEL, 32));
+                  editor.invalidate();
               }
 
               private void pick(int code) {
-                  Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*");
-                  startActivityForResult(i, code);
+                  startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), code);
               }
 
               @Override protected void onActivityResult(int code, int res, Intent data) {
                   if (res != RESULT_OK || data == null || data.getData() == null) return;
                   try {
                       Bitmap bmp = load(data.getData());
-                      if (code == 2) { back = bmp; mode = 4; render(); return; }
+                      if (code == 2) { back = bmp; mode = 5; editor.invalidate(); return; }
                       original = bmp;
-                      cut = result = null;
-                      view.setImageBitmap(bmp);
-                      remove();
+                      cut = bmp.copy(Bitmap.Config.ARGB_8888, true);
+                      cut.setHasAlpha(true);
+                      undo.clear();
+                      editor.reset();
+                      auto();
                   } catch (Exception e) { status.setText("تعذّر فتح الصورة"); }
               }
 
@@ -161,78 +243,104 @@ jobs:
                       }).copy(Bitmap.Config.ARGB_8888, false);
               }
 
-              private void remove() {
+              private void remember() {
+                  undo.push(cut.copy(Bitmap.Config.ARGB_8888, true));
+                  if (undo.size() > 5) undo.removeLast();
+              }
+
+              private void auto() {
+                  if (original == null) return;
                   final int id = ++job;
                   status.setText("جارٍ مسح الخلفية...");
                   segmenter.process(InputImage.fromBitmap(original, 0))
                       .addOnSuccessListener(r -> {
                           if (id != job) return;
-                          cut = r.getForegroundBitmap();
-                          if (cut == null) { status.setText("لم أجد عنصراً واضحاً في الصورة"); return; }
-                          status.setText("تم! المس الصورة مطولاً لرؤية الأصل");
-                          render();
+                          Bitmap f = r.getForegroundBitmap();
+                          if (f == null) { status.setText("لم أجد عنصراً واضحاً، استخدم الممحاة"); return; }
+                          remember();
+                          cut = f.copy(Bitmap.Config.ARGB_8888, true);
+                          status.setText("تم! صحّح الحواف بإصبع، وكبّر بإصبعين");
+                          editor.invalidate();
                       })
                       .addOnFailureListener(e -> {
-                          if (id == job) status.setText("انتظر دقيقة مع اتصال بالإنترنت ثم اختر الصورة مرة أخرى\n" + e.getMessage());
+                          if (id == job) status.setText("النموذج قيد التنزيل؟ انتظر ثم اضغط «تلقائي»");
                       });
               }
 
-              private void render() {
-                  if (cut == null) return;
-                  int w = cut.getWidth(), h = cut.getHeight();
-                  result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                  Canvas c = new Canvas(result);
+              private void background(Canvas c, int w, int h) {
                   Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
-                  if (mode == 1) c.drawColor(Color.WHITE);
-                  if (mode == 2) c.drawColor(Color.BLACK);
-                  if (mode == 3) {
-                      p.setShader(new LinearGradient(0, 0, w, h, 0xff6a4bd1, 0xff5ee0c8, Shader.TileMode.CLAMP));
-                      c.drawRect(0, 0, w, h, p);
-                      p.setShader(null);
-                  }
-                  if (mode == 4 && back != null) {
+                  if (mode == 1) p.setColor(Color.WHITE);
+                  if (mode == 2) p.setColor(Color.BLACK);
+                  if (mode == 3) p.setShader(new LinearGradient(0, 0, w, h, 0xff6a4bd1, 0xff5ee0c8, Shader.TileMode.CLAMP));
+                  if (mode == 4) p.setShader(new LinearGradient(0, 0, w, h, 0xffff7a8a, 0xffffd166, Shader.TileMode.CLAMP));
+                  if (mode >= 1 && mode <= 4) c.drawRect(0, 0, w, h, p);
+                  if (mode == 5 && back != null) {
                       float k = Math.max((float) w / back.getWidth(), (float) h / back.getHeight());
                       float bw = back.getWidth() * k, bh = back.getHeight() * k;
                       c.drawBitmap(back, null, new RectF((w - bw) / 2, (h - bh) / 2, (w + bw) / 2, (h + bh) / 2), p);
                   }
-                  c.drawBitmap(cut, 0, 0, p);
-                  view.setBackground(mode == 0 ? checker() : null);
-                  view.setImageBitmap(result);
-              }
-
-              private Drawable checker() {
-                  Bitmap t = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888);
-                  Canvas c = new Canvas(t);
-                  c.drawColor(Color.WHITE);
-                  Paint p = new Paint();
-                  p.setColor(0xffcccccc);
-                  c.drawRect(0, 0, 20, 20, p);
-                  c.drawRect(20, 20, 40, 40, p);
-                  BitmapDrawable d = new BitmapDrawable(getResources(), t);
-                  d.setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
-                  return d;
               }
 
               private void save() {
-                  if (result == null) { toast("اختر صورة أولاً"); return; }
+                  if (cut == null) { toast("اختر صورة أولاً"); return; }
                   try {
+                      Bitmap out = Bitmap.createBitmap(cut.getWidth(), cut.getHeight(), Bitmap.Config.ARGB_8888);
+                      Canvas c = new Canvas(out);
+                      background(c, out.getWidth(), out.getHeight());
+                      c.drawBitmap(cut, 0, 0, null);
                       ContentValues v = new ContentValues();
                       v.put(MediaStore.Images.Media.DISPLAY_NAME, "qass_" + System.currentTimeMillis() + ".png");
                       v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
                       v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Qass");
                       Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
-                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                          result.compress(Bitmap.CompressFormat.PNG, 100, out);
+                      try (OutputStream s = getContentResolver().openOutputStream(uri)) {
+                          out.compress(Bitmap.CompressFormat.PNG, 100, s);
                       }
                       toast("تم الحفظ في المعرض");
                   } catch (Exception e) { toast("تعذّر الحفظ"); }
               }
 
               private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
-          }
-          EOF
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: qass-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+
+              private class Editor extends View {
+                  private float zoom = 1, panX, panY, lastX, lastY, span, midX, midY;
+                  private boolean drawing, pinching;
+
+                  Editor(Context c) { super(c); }
+
+                  void reset() { zoom = 1; panX = panY = 0; invalidate(); }
+
+                  private Matrix matrix() {
+                      float k = Math.min((float) getWidth() / cut.getWidth(), (float) getHeight() / cut.getHeight()) * zoom;
+                      Matrix m = new Matrix();
+                      m.setScale(k, k);
+                      m.postTranslate((getWidth() - cut.getWidth() * k) / 2 + panX,
+                          (getHeight() - cut.getHeight() * k) / 2 + panY);
+                      return m;
+                  }
+
+                  @Override protected void onDraw(Canvas c) {
+                      if (cut == null) return;
+                      c.clipRect(0, 0, getWidth(), getHeight());
+                      c.concat(matrix());
+                      int w = cut.getWidth(), h = cut.getHeight();
+                      if (showOriginal) { c.drawBitmap(original, 0, 0, null); return; }
+                      if (mode == 0) {
+                          Paint p = new Paint();
+                          int q = Math.max(w, h) / 40 + 1;
+                          for (int y = 0; y < h; y += q)
+                              for (int x = 0; x < w; x += q) {
+                                  p.setColor((x / q + y / q) % 2 == 0 ? Color.WHITE : 0xffcccccc);
+                                  c.drawRect(x, y, Math.min(x + q, w), Math.min(y + q, h), p);
+                              }
+                      } else background(c, w, h);
+                      c.drawBitmap(cut, 0, 0, null);
+                  }
+
+                  private void stroke(float x, float y) {
+                      Matrix inv = new Matrix();
+                      matrix().invert(inv);
+                      float[] pts = {lastX, lastY, x, y};
+                      inv.mapPoints(pts);
+                      Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                      p.setStyle(Paint.
