@@ -1,0 +1,238 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/app/qass
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          echo "plugins { id 'com.android.application' version '8.7.3' apply false }" > build.gradle
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'app.qass'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.qass'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies {
+              implementation 'com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="قَصّ" android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="subject_segment"/>
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/app/qass/MainActivity.java <<'EOF'
+          package app.qass;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.*;
+          import android.widget.*;
+          import com.google.android.gms.common.moduleinstall.*;
+          import com.google.mlkit.vision.common.InputImage;
+          import com.google.mlkit.vision.segmentation.subject.*;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private ImageView view;
+              private TextView status;
+              private Bitmap original, cut, back, result;
+              private int mode = 0, job = 0;
+              private SubjectSegmenter segmenter;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  segmenter = SubjectSegmentation.getClient(
+                      new SubjectSegmenterOptions.Builder().enableForegroundBitmap().build());
+                  ModuleInstall.getClient(this).installModules(
+                      ModuleInstallRequest.newBuilder().addApi(segmenter).build());
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xff12142b);
+                  root.setPadding(32, 48, 32, 32);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+                  status = new TextView(this);
+                  status.setTextColor(Color.WHITE);
+                  status.setTextSize(18);
+                  status.setGravity(Gravity.CENTER);
+                  status.setText("اختر صورة لمسح خلفيتها");
+                  root.addView(status);
+
+                  view = new ImageView(this);
+                  view.setAdjustViewBounds(true);
+                  view.setOnTouchListener((v, e) -> {
+                      if (result == null) return false;
+                      boolean down = e.getAction() == MotionEvent.ACTION_DOWN
+                          || e.getAction() == MotionEvent.ACTION_MOVE;
+                      view.setImageBitmap(down ? original : result);
+                      return true;
+                  });
+                  FrameLayout frame = new FrameLayout(this);
+                  frame.addView(view, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+                  root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  button(root, "📷 اختر صورة", () -> pick(1));
+                  LinearLayout row = new LinearLayout(this);
+                  String[] names = {"شفاف", "أبيض", "أسود", "متدرج"};
+                  for (int i = 0; i < names.length; i++) {
+                      final int m = i;
+                      Button btn = button(row, names[i], () -> { mode = m; render(); });
+                      btn.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                  }
+                  root.addView(row);
+                  button(root, "🖼️ خلفية من صورة", () -> pick(2));
+                  button(root, "💾 حفظ PNG", this::save);
+                  setContentView(root);
+              }
+
+              private Button button(LinearLayout parent, String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> action.run());
+                  parent.addView(b);
+                  return b;
+              }
+
+              private void pick(int code) {
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*");
+                  startActivityForResult(i, code);
+              }
+
+              @Override protected void onActivityResult(int code, int res, Intent data) {
+                  if (res != RESULT_OK || data == null || data.getData() == null) return;
+                  try {
+                      Bitmap bmp = load(data.getData());
+                      if (code == 2) { back = bmp; mode = 4; render(); return; }
+                      original = bmp;
+                      cut = result = null;
+                      view.setImageBitmap(bmp);
+                      remove();
+                  } catch (Exception e) { status.setText("تعذّر فتح الصورة"); }
+              }
+
+              private Bitmap load(Uri uri) throws Exception {
+                  return ImageDecoder.decodeBitmap(
+                      ImageDecoder.createSource(getContentResolver(), uri), (d, info, s) -> {
+                          d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                          int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                          float k = Math.min(1f, 2048f / Math.max(w, h));
+                          d.setTargetSize(Math.round(w * k), Math.round(h * k));
+                      }).copy(Bitmap.Config.ARGB_8888, false);
+              }
+
+              private void remove() {
+                  final int id = ++job;
+                  status.setText("جارٍ مسح الخلفية...");
+                  segmenter.process(InputImage.fromBitmap(original, 0))
+                      .addOnSuccessListener(r -> {
+                          if (id != job) return;
+                          cut = r.getForegroundBitmap();
+                          if (cut == null) { status.setText("لم أجد عنصراً واضحاً في الصورة"); return; }
+                          status.setText("تم! المس الصورة مطولاً لرؤية الأصل");
+                          render();
+                      })
+                      .addOnFailureListener(e -> {
+                          if (id == job) status.setText("انتظر دقيقة مع اتصال بالإنترنت ثم اختر الصورة مرة أخرى\n" + e.getMessage());
+                      });
+              }
+
+              private void render() {
+                  if (cut == null) return;
+                  int w = cut.getWidth(), h = cut.getHeight();
+                  result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(result);
+                  Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
+                  if (mode == 1) c.drawColor(Color.WHITE);
+                  if (mode == 2) c.drawColor(Color.BLACK);
+                  if (mode == 3) {
+                      p.setShader(new LinearGradient(0, 0, w, h, 0xff6a4bd1, 0xff5ee0c8, Shader.TileMode.CLAMP));
+                      c.drawRect(0, 0, w, h, p);
+                      p.setShader(null);
+                  }
+                  if (mode == 4 && back != null) {
+                      float k = Math.max((float) w / back.getWidth(), (float) h / back.getHeight());
+                      float bw = back.getWidth() * k, bh = back.getHeight() * k;
+                      c.drawBitmap(back, null, new RectF((w - bw) / 2, (h - bh) / 2, (w + bw) / 2, (h + bh) / 2), p);
+                  }
+                  c.drawBitmap(cut, 0, 0, p);
+                  view.setBackground(mode == 0 ? checker() : null);
+                  view.setImageBitmap(result);
+              }
+
+              private Drawable checker() {
+                  Bitmap t = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(t);
+                  c.drawColor(Color.WHITE);
+                  Paint p = new Paint();
+                  p.setColor(0xffcccccc);
+                  c.drawRect(0, 0, 20, 20, p);
+                  c.drawRect(20, 20, 40, 40, p);
+                  BitmapDrawable d = new BitmapDrawable(getResources(), t);
+                  d.setTileModeXY(Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+                  return d;
+              }
+
+              private void save() {
+                  if (result == null) { toast("اختر صورة أولاً"); return; }
+                  try {
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Images.Media.DISPLAY_NAME, "qass_" + System.currentTimeMillis() + ".png");
+                      v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                      v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Qass");
+                      Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          result.compress(Bitmap.CompressFormat.PNG, 100, out);
+                      }
+                      toast("تم الحفظ في المعرض");
+                  } catch (Exception e) { toast("تعذّر الحفظ"); }
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qass-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
