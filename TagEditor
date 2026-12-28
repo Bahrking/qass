@@ -1,0 +1,357 @@
+P=app/src/main; J=$P/java/com/example/tageditor
+mkdir -p $J $P/res/values $P/res/values-ar .github/workflows
+
+cat > settings.gradle.kts <<'E'
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "TagEditor"
+include(":app")
+E
+
+cat > build.gradle.kts <<'E'
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+}
+E
+
+cat > gradle.properties <<'E'
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx2g
+E
+
+cat > app/build.gradle.kts <<'E'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+android {
+    namespace = "com.example.tageditor"
+    compileSdk = 34
+    defaultConfig { applicationId = "com.example.tageditor"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+    buildFeatures { compose = true }
+}
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("net.jthink:jaudiotagger:3.0.1")
+}
+E
+
+cat > $P/AndroidManifest.xml <<'E'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+  <application android:label="@string/app_name" android:supportsRtl="true" android:requestLegacyExternalStorage="true"
+      android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+    <activity android:name=".MainActivity" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name="androidx.appcompat.app.AppLocalesMetadataHolderService" android:enabled="false" android:exported="false">
+      <meta-data android:name="autoStoreLocales" android:value="true"/>
+    </service>
+  </application>
+</manifest>
+E
+
+cat > $P/res/values/strings.xml <<'E'
+<resources>
+  <string name="app_name">Tag Editor</string>
+  <string name="title">Title</string>
+  <string name="artist">Artist</string>
+  <string name="album">Album</string>
+  <string name="year">Year</string>
+  <string name="genre">Genre</string>
+  <string name="search">Search online</string>
+  <string name="save">Save</string>
+  <string name="back">Back</string>
+  <string name="edit">Edit selected</string>
+  <string name="filter">Find a song</string>
+  <string name="lang">العربية</string>
+  <string name="done">Saved</string>
+  <string name="fail">Something failed</string>
+  <string name="batch">Empty fields stay unchanged</string>
+  <string name="cover">Cover will be added</string>
+</resources>
+E
+
+cat > $P/res/values-ar/strings.xml <<'E'
+<resources>
+  <string name="app_name">محرر الأغاني</string>
+  <string name="title">العنوان</string>
+  <string name="artist">الفنان</string>
+  <string name="album">الألبوم</string>
+  <string name="year">السنة</string>
+  <string name="genre">النوع</string>
+  <string name="search">بحث على الإنترنت</string>
+  <string name="save">حفظ</string>
+  <string name="back">رجوع</string>
+  <string name="edit">تعديل المحدد</string>
+  <string name="filter">ابحث عن أغنية</string>
+  <string name="lang">English</string>
+  <string name="done">تم الحفظ</string>
+  <string name="fail">حدث خطأ</string>
+  <string name="batch">الحقول الفارغة لن تتغير</string>
+  <string name="cover">سيتم إضافة الغلاف</string>
+</resources>
+E
+
+cat > $J/Data.kt <<'E'
+package com.example.tageditor
+
+import android.content.*
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.provider.MediaStore
+import org.jaudiotagger.audio.AudioFileIO
+import org.jaudiotagger.tag.FieldKey
+import org.jaudiotagger.tag.images.ArtworkFactory
+import org.json.JSONObject
+import java.io.File
+import java.net.*
+
+data class Song(val uri: Uri, val path: String, val title: String, val artist: String, val album: String)
+data class Match(val title: String, val artist: String, val album: String, val year: String, val releaseId: String)
+val KEYS = listOf(FieldKey.TITLE, FieldKey.ARTIST, FieldKey.ALBUM, FieldKey.YEAR, FieldKey.GENRE)
+
+fun loadSongs(c: Context): List<Song> {
+    val base = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+    val cols = arrayOf("_id", "_data", "title", "artist", "album")
+    val out = mutableListOf<Song>()
+    c.contentResolver.query(base, cols, "is_music != 0", null, "title")?.use {
+        while (it.moveToNext()) out += Song(ContentUris.withAppendedId(base, it.getLong(0)),
+            it.getString(1) ?: "", it.getString(2) ?: "", it.getString(3) ?: "", it.getString(4) ?: "")
+    }
+    return out
+}
+
+private fun tempCopy(c: Context, s: Song): File {
+    val f = File.createTempFile("song", "." + s.path.substringAfterLast('.').lowercase(), c.cacheDir)
+    c.contentResolver.openInputStream(s.uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } }
+    return f
+}
+
+fun readTags(c: Context, s: Song): List<String> {
+    val f = tempCopy(c, s)
+    try {
+        val tag = AudioFileIO.read(f).tag
+        return KEYS.map { tag?.getFirst(it) ?: "" }
+    } finally { f.delete() }
+}
+
+fun writeTags(c: Context, s: Song, values: List<String>, cover: ByteArray?) {
+    val f = tempCopy(c, s)
+    val backup = f.copyTo(File(c.cacheDir, "backup_" + f.name))
+    var restored = true
+    try {
+        val audio = AudioFileIO.read(f)
+        val tag = audio.tagOrCreateAndSetDefault
+        KEYS.zip(values).forEach { (k, v) -> if (v.isNotBlank()) tag.setField(k, v.trim()) }
+        if (cover != null) {
+            val img = File(c.cacheDir, "cover.jpg").apply { writeBytes(cover) }
+            tag.deleteArtworkField()
+            tag.setField(ArtworkFactory.createArtworkFromFile(img))
+        }
+        audio.commit()
+        fun put(src: File) = c.contentResolver.openOutputStream(s.uri, "wt")!!.use { o -> src.inputStream().use { it.copyTo(o) } }
+        try { put(f) } catch (e: Exception) { restored = false; put(backup); restored = true; throw e }
+        MediaScannerConnection.scanFile(c, arrayOf(s.path), null, null)
+    } finally { f.delete(); if (restored) backup.delete() }
+}
+
+private fun get(url: String): ByteArray {
+    val h = URL(url).openConnection() as HttpURLConnection
+    h.setRequestProperty("User-Agent", "TagEditor/1.0 (https://github.com)")
+    h.connectTimeout = 15000; h.readTimeout = 15000
+    return h.inputStream.use { it.readBytes() }
+}
+
+fun search(query: String): List<Match> {
+    val q = URLEncoder.encode(query, "UTF-8")
+    val list = JSONObject(String(get("https://musicbrainz.org/ws/2/recording?fmt=json&limit=5&query=$q"))).getJSONArray("recordings")
+    return (0 until list.length()).map { i ->
+        val r = list.getJSONObject(i)
+        val release = r.optJSONArray("releases")?.optJSONObject(0)
+        Match(r.optString("title"),
+            r.optJSONArray("artist-credit")?.optJSONObject(0)?.optString("name") ?: "",
+            release?.optString("title") ?: "",
+            release?.optString("date")?.take(4) ?: "",
+            release?.optString("id") ?: "")
+    }
+}
+
+fun cover(releaseId: String): ByteArray? = runCatching { get("https://coverartarchive.org/release/$releaseId/front-500") }.getOrNull()
+E
+
+cat > $J/MainActivity.kt <<'E'
+package com.example.tageditor
+
+import android.Manifest
+import android.os.*
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.activity.compose.*
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.os.LocaleListCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.*
+import org.jaudiotagger.tag.TagOptionSingleton
+
+class MainActivity : AppCompatActivity() {
+    private var songs by mutableStateOf(listOf<Song>())
+    private var picked by mutableStateOf(setOf<Song>())
+    private var editing by mutableStateOf(false)
+    private var busy by mutableStateOf(false)
+    private var pending: (() -> Unit)? = null
+
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { reload() }
+    private val writeAccess = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        if (it.resultCode == RESULT_OK) pending?.invoke()
+        pending = null
+    }
+
+    private fun <T> io(block: () -> T, done: (T) -> Unit) {
+        busy = true
+        lifecycleScope.launch {
+            runCatching { withContext(Dispatchers.IO) { block() } }
+                .onSuccess(done).onFailure { toast(R.string.fail) }
+            busy = false
+        }
+    }
+    private fun toast(id: Int) = Toast.makeText(this, id, Toast.LENGTH_SHORT).show()
+    private fun reload() = io({ loadSongs(this) }) { songs = it }
+
+    private fun save(values: List<String>, art: ByteArray?) {
+        val targets = picked.toList()
+        val action = {
+            io({ targets.forEach { writeTags(this, it, values, art) } }) {
+                toast(R.string.done); editing = false; picked = emptySet(); reload()
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            pending = action
+            val request = MediaStore.createWriteRequest(contentResolver, targets.map { it.uri })
+            writeAccess.launch(IntentSenderRequest.Builder(request.intentSender).build())
+        } else action()
+    }
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        TagOptionSingleton.getInstance().isAndroid = true
+        setContent {
+            MaterialTheme(if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) {
+                    Column(Modifier.safeDrawingPadding().padding(12.dp)) {
+                        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (editing) Editor() else Library()
+                    }
+                }
+            }
+        }
+        permissions.launch(when {
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_AUDIO)
+            Build.VERSION.SDK_INT >= 30 -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        })
+    }
+
+    @Composable
+    private fun ColumnScope.Library() {
+        var filter by remember { mutableStateOf("") }
+        TextButton({
+            val next = if (resources.configuration.locales[0].language == "ar") "en" else "ar"
+            AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(next))
+        }) { Text(stringResource(R.string.lang)) }
+        OutlinedTextField(filter, { filter = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.filter)) })
+        LazyColumn(Modifier.weight(1f)) {
+            items(songs.filter { "${it.title} ${it.artist} ${it.album}".contains(filter, true) }) { s ->
+                val toggle = { picked = if (s in picked) picked - s else picked + s }
+                Row(Modifier.fillMaxWidth().clickable { toggle() }, verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(s in picked, { toggle() })
+                    Column { Text(s.title); Text(s.artist, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        }
+        Button({ editing = true }, Modifier.fillMaxWidth(), enabled = picked.isNotEmpty() && !busy) {
+            Text("${stringResource(R.string.edit)} (${picked.size})")
+        }
+    }
+
+    @Composable
+    private fun Editor() {
+        val single = picked.singleOrNull()
+        var values by remember { mutableStateOf(List(KEYS.size) { "" }) }
+        var matches by remember { mutableStateOf(listOf<Match>()) }
+        var art by remember { mutableStateOf<ByteArray?>(null) }
+        LaunchedEffect(Unit) { if (single != null) io({ readTags(this@MainActivity, single) }) { values = it } }
+        BackHandler { editing = false }
+        val labels = listOf(R.string.title, R.string.artist, R.string.album, R.string.year, R.string.genre)
+        LazyColumn {
+            item {
+                TextButton({ editing = false }) { Text(stringResource(R.string.back)) }
+                if (single == null) Text(stringResource(R.string.batch))
+                labels.forEachIndexed { i, label ->
+                    OutlinedTextField(values[i], { v -> values = values.toMutableList().also { it[i] = v } },
+                        Modifier.fillMaxWidth(), label = { Text(stringResource(label)) })
+                }
+                if (art != null) Text(stringResource(R.string.cover))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button({ save(values, art) }, enabled = !busy) { Text(stringResource(R.string.save)) }
+                    if (single != null) OutlinedButton({
+                        io({ search("${values[0]} ${values[1]}".replace(Regex("[^\\p{L}\\p{M}\\p{N} ]"), " ")) }) { matches = it }
+                    }, enabled = !busy) { Text(stringResource(R.string.search)) }
+                }
+            }
+            items(matches) { m ->
+                ListItem(headlineContent = { Text("${m.title} - ${m.artist}") },
+                    supportingContent = { Text("${m.album} ${m.year}") },
+                    modifier = Modifier.clickable(enabled = !busy) {
+                        values = listOf(m.title, m.artist, m.album, m.year, values[4])
+                        art = null
+                        io({ cover(m.releaseId) }) { art = it }
+                    })
+            }
+        }
+    }
+}
+E
+
+cat > .github/workflows/build.yml <<'E'
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: TagEditor-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+E
+
+git add . && git commit -m "Tag Editor" && git push
